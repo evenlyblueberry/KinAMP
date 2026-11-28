@@ -22,6 +22,9 @@ Features
 - Fast access to Bluetooth and frontlight settings
 - Background mode to continue listening while reading.
 - Sleep mode for automatic stopping after a given time or at the end of the playlist
+- Custom playlists (create, switch, edit, rename, and delete playlists, with tracks shared across playlists)
+- `.lrc` lyrics viewer (timed and untimed lyrics, UTF-8 and UTF-16 support, paged navigation)
+- Wider touch-friendly playlist scrollbar and responsive playback start/pause
 - Uses [miniaudio](https://github.com/mackron/miniaudio) library for decoding.
 - Uses the integrated GStreamer library for output
 - No other dependencies
@@ -51,6 +54,22 @@ The controls are straightforward: Previous, Play/Pause, Stop and Next buttons, p
 The player has 2 modes: *music mode*, which plays local audio files, and *radio mode*, which plays internet radio stations. Switch between the two modes with the button in the lower left corner.
 
 Music decoding itself uses relatively little power; on an e-ink device, the frontlight and screen redraws consume far more energy. To preserve battery, it's recommended to *turn off (or dim) the frontlight* and enable the *reduce screen refresh* option.
+
+#### Custom playlists
+
+In music mode, tap the **Playlist** button in the bottom bar to open the playlist menu:
+
+- **+ Create new playlist...** — enter a name and select which tracks to include (songs can appear in multiple playlists).
+- **Saved playlists** — tap any saved playlist to load it into the main list. Playlists are saved as `.m3u` files in the `playlists/` folder inside KinAMP's directory.
+- **All Music** — reload all supported audio files from your music folder (`/mnt/us/music` by default).
+- **Manage playlists...** — edit, rename, or delete saved playlists.
+- **Clear current list** — clear the active queue.
+
+#### Using lyrics
+
+Tap the **Lyrics** button next to the song title in music mode to read lyrics for the currently playing (or selected) track.
+
+KinAMP looks for a `.lrc` file (`.lrc`, `.LRC`, or `.Lrc`) in the same folder with the same filename stem as the audio file (for example `Song.lrc` next to `Song.mp3`). Both timed and untimed `.lrc` files (UTF-8 and UTF-16) are supported, with **Prev** / **Next** page buttons for e-ink reading.
 
 #### Using radio mode
 
