@@ -100,6 +100,7 @@ if(LIPC_LIBRARY)
         icy_client.cpp
         tags.cpp
         station_db.cpp
+        lyrics.cpp
         ${MPEG4_SOURCES}
     )
 

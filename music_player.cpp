@@ -13,6 +13,7 @@
 #include <locale>
 #include <ctime>
 #include <cctype>
+#include <cmath>
 
 #include "openlipc/openlipc.h"
 
@@ -20,6 +21,8 @@
 #include "tags.h"
 #include "icons.h"
 #include "radiodialog.hpp"
+#include "playlistdialog.hpp"
+#include "lyrics.h"
 
 // KINAMP_VERSION comes from project() in CMakeLists.txt. No fallback: a guessed
 // version makes the update check offer bogus updates.
@@ -83,6 +86,7 @@ struct AppData {
 
     std::string next_song_path;
     std::string last_title;
+    std::string active_playlist_name;
     int current_index;
     GtkWidget *shuffle_button;
     GtkWidget *repeat_button;
@@ -92,6 +96,10 @@ struct AppData {
     GtkWidget *music_action_hbox;
     GtkWidget *radio_action_hbox;
     GtkWidget *switch_mode_button;
+    GtkWidget *lyrics_button;
+    GtkWidget *playlist_heading_label;
+    GtkWidget *playlist_menu;
+    guint playlist_action_idle_id;
     
     GtkWidget *window;
 };
@@ -317,42 +325,12 @@ void on_eos_cb(void* user_data) {
 }
 
 
-// How a track reads once its tags are known. Empty when there's no title to
-// build on - the caller's cue to fall back to the file name.
-static std::string format_track_label(const std::string &artist, const std::string &title) {
-    if (title.empty()) return "";
-    return artist.empty() ? title : artist + " - " + title;
-}
-
-static std::string file_name_of(const char *full_path) {
-    char *path_copy = g_strdup(full_path);
-    std::string name = basename(path_copy);
-    g_free(path_copy);
-    return name;
-}
-
 // Now playing label: tags when the file carries them, otherwise the file name.
 // The backend fills meta_* in play_file(), so this only means anything for the
 // track currently loaded.
 static std::string now_playing_label(MusicBackend *backend, const char *full_path) {
-    std::string label = format_track_label(backend->meta_artist, backend->meta_title);
-    return label.empty() ? file_name_of(full_path) : label;
-}
-
-// Playlist row lengths read M:SS, or H:MM:SS for audiobook chapters that run
-// past the hour. Unknown length shows nothing.
-static std::string format_duration(int seconds) {
-    if (seconds <= 0) return "";
-
-    char buf[32];
-    int hours = seconds / 3600;
-    int minutes = (seconds % 3600) / 60;
-    if (hours > 0) {
-        snprintf(buf, sizeof(buf), "%d:%02d:%02d", hours, minutes, seconds % 60);
-    } else {
-        snprintf(buf, sizeof(buf), "%d:%02d", minutes, seconds % 60);
-    }
-    return buf;
+    std::string label = playlist_format_track_label(backend->meta_artist, backend->meta_title);
+    return label.empty() ? playlist_file_name_of(full_path) : label;
 }
 
 // Reading tags opens every file, which on Kindle storage stalls the UI for
@@ -388,10 +366,10 @@ static gboolean scan_playlist_tags_cb(gpointer data) {
             read_audio_tags(path, &tags);
 
             // Untagged files keep the file name they went in with.
-            std::string label = format_track_label(tags.artist, tags.title);
-            if (label.empty()) label = file_name_of(path);
+            std::string label = playlist_format_track_label(tags.artist, tags.title);
+            if (label.empty()) label = playlist_file_name_of(path);
 
-            std::string length = format_duration(tags.duration_seconds);
+            std::string length = playlist_format_duration(tags.duration_seconds);
             if (!length.empty()) label += " (" + length + ")";
 
             gtk_list_store_set(app_data->playlist_store, &iter,
@@ -428,7 +406,7 @@ static bool m3u_entry(std::string *line) {
 // Adds a row showing the file name; the tag scan replaces it later. Every
 // playlist insertion goes through here.
 static void playlist_append(GtkListStore *store, const char *file_path) {
-    std::string name = file_name_of(file_path);
+    std::string name = playlist_file_name_of(file_path);
 
     GtkTreeIter iter;
     gtk_list_store_append(store, &iter);
@@ -570,6 +548,73 @@ void volume_apply(AppData *app_data, double volume) {
     if (app_data->volume_slider) gtk_widget_queue_draw(app_data->volume_slider);
 }
 
+static void update_playlist_heading(AppData *app_data) {
+    if (!app_data->playlist_heading_label) return;
+    if (app_data->is_radio_mode) {
+        gtk_label_set_markup(GTK_LABEL(app_data->playlist_heading_label), "<b>Radio</b>");
+        return;
+    }
+    if (app_data->active_playlist_name.empty()) {
+        gtk_label_set_markup(GTK_LABEL(app_data->playlist_heading_label), "<b>Playlist</b>");
+    } else {
+        gchar *markup = g_markup_printf_escaped("<b>Playlist: %s</b>",
+                                                app_data->active_playlist_name.c_str());
+        gtk_label_set_markup(GTK_LABEL(app_data->playlist_heading_label), markup);
+        g_free(markup);
+    }
+}
+
+static void current_playlist_paths(AppData *app_data, std::vector<std::string> *paths) {
+    paths->clear();
+    GtkTreeIter iter;
+    gboolean valid = gtk_tree_model_get_iter_first(GTK_TREE_MODEL(app_data->playlist_store), &iter);
+    while (valid) {
+        gchar *path = NULL;
+        gtk_tree_model_get(GTK_TREE_MODEL(app_data->playlist_store), &iter,
+                           PLAYLIST_COL_PATH, &path, -1);
+        if (path) {
+            paths->push_back(path);
+            g_free(path);
+        }
+        valid = gtk_tree_model_iter_next(GTK_TREE_MODEL(app_data->playlist_store), &iter);
+    }
+}
+
+static void current_known_labels(AppData *app_data, std::vector<PlaylistPathLabel> *labels) {
+    labels->clear();
+    GtkTreeIter iter;
+    gboolean valid = gtk_tree_model_get_iter_first(GTK_TREE_MODEL(app_data->playlist_store), &iter);
+    while (valid) {
+        gchar *path = NULL;
+        gchar *disp = NULL;
+        gboolean scanned = FALSE;
+        gtk_tree_model_get(GTK_TREE_MODEL(app_data->playlist_store), &iter,
+                           PLAYLIST_COL_PATH, &path,
+                           PLAYLIST_COL_DISPLAY, &disp,
+                           PLAYLIST_COL_SCANNED, &scanned, -1);
+        if (path && disp && scanned) {
+            PlaylistPathLabel item;
+            item.path = path;
+            item.label = disp;
+            labels->push_back(item);
+        }
+        g_free(path);
+        g_free(disp);
+        valid = gtk_tree_model_iter_next(GTK_TREE_MODEL(app_data->playlist_store), &iter);
+    }
+}
+
+static void save_active_custom_playlist(AppData *app_data) {
+    if (app_data->active_playlist_name.empty()) return;
+    SavedPlaylist sp;
+    std::string path = playlist_find_by_name(app_data->active_playlist_name, &sp)
+        ? sp.path
+        : playlist_unique_path_for_name(app_data->active_playlist_name);
+    std::vector<std::string> paths;
+    current_playlist_paths(app_data, &paths);
+    playlist_write_file(path, app_data->active_playlist_name, paths);
+}
+
 void save_state(AppData *app_data) {
     // Only save music playlist if we are in music mode (or we should preserve it regardless)
     // Actually, playlist is always in playlist_store, even if hidden.
@@ -613,6 +658,7 @@ void save_state(AppData *app_data) {
         conffile << "playback_strategy=" << app_data->current_strategy << std::endl;
         conffile << "is_radio_mode=" << (app_data->is_radio_mode ? 1 : 0) << std::endl;
         conffile << "volume=" << app_data->backend->get_volume() << std::endl;
+        conffile << "active_playlist=" << app_data->active_playlist_name << std::endl;
         conffile.close();
     }
 }
@@ -621,6 +667,14 @@ void save_state(AppData *app_data) {
 // gtk_main() so the device can suspend again.
 void quit_app(AppData *app_data) {
     save_state(app_data);
+    if (app_data->playlist_action_idle_id > 0) {
+        g_source_remove(app_data->playlist_action_idle_id);
+        app_data->playlist_action_idle_id = 0;
+    }
+    if (app_data->playlist_menu) {
+        gtk_widget_destroy(app_data->playlist_menu);
+        app_data->playlist_menu = NULL;
+    }
     app_data->backend->stop();
     LipcSetIntProperty(lipcInstance,"com.lab126.powerd","flIntensity",app_data->flIntensity);
     LipcSetIntProperty(lipcInstance,"com.lab126.btfd","ensureBTconnection",0);
@@ -694,9 +748,29 @@ void load_state(AppData *app_data) {
             if (const char *value = config_value(line, "volume=")) {
                 volume_apply(app_data, parse_double(value, 1.0));
             }
+            if (const char *value = config_value(line, "active_playlist=")) {
+                std::string candidate = playlist_trim(value);
+                if (!candidate.empty() && playlist_find_by_name(candidate, NULL)) {
+                    app_data->active_playlist_name = candidate;
+                }
+            }
         }
         conffile.close();
     }
+    if (!app_data->active_playlist_name.empty()) {
+        SavedPlaylist active_sp;
+        if (playlist_find_by_name(app_data->active_playlist_name, &active_sp)) {
+            std::vector<std::string> active_tracks;
+            if (playlist_read_file(active_sp.path, NULL, &active_tracks)) {
+                gtk_list_store_clear(app_data->playlist_store);
+                for (size_t i = 0; i < active_tracks.size(); ++i) {
+                    playlist_append(app_data->playlist_store, active_tracks[i].c_str());
+                }
+                queue_tag_scan(app_data, true);
+            }
+        }
+    }
+    update_playlist_heading(app_data);
 
     // First run: neither state file exists yet, so the playlist is empty and
     // there is nothing to show. Seed it with the demo track shipped next to the
@@ -783,61 +857,16 @@ void scale_label_font(GtkWidget *label, double scale) {
     pango_attr_list_unref(attrs);
 }
 
-// Everything music_backend can decode: miniaudio takes the first four, FAAD the
-// MP4 container ones. Keep in sync with detect_format_helper() in
-// music_backend.cpp. Both the folder scan and the file chooser below read this
-// one list.
-static const char *SUPPORTED_EXTENSIONS[] = {
-    ".mp3", ".flac", ".wav", ".ogg", ".m4a", ".m4b", ".mp4"
-};
-
-// Case-insensitive: files ripped elsewhere routinely arrive as .MP3 or .Flac,
-// which used to be silently skipped.
-static bool has_supported_extension(const char *filename) {
-    const char *ext = strrchr(filename, '.');
-    if (ext == NULL) {
-        return false;
-    }
-    for (size_t i = 0; i < G_N_ELEMENTS(SUPPORTED_EXTENSIONS); ++i) {
-        if (strcasecmp(ext, SUPPORTED_EXTENSIONS[i]) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // GTK2's pattern filters are case-sensitive glob, so a custom matcher is the
 // only way to get .MP3 listed alongside .mp3 in the file chooser.
 static gboolean music_file_filter(const GtkFileFilterInfo *info, gpointer data) {
     (void)data;
-    return (info->filename != NULL && has_supported_extension(info->filename)) ? TRUE : FALSE;
+    return (info->filename != NULL && playlist_has_supported_ext(info->filename)) ? TRUE : FALSE;
 }
 
 void add_directory_to_playlist(const char *dir_path, GtkListStore *playlist_store) {
-    DIR *dir = opendir(dir_path);
-    if (dir == NULL) {
-        return;
-    }
-
     std::vector<std::string> files;
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL) {
-        if (entry->d_type == DT_DIR) {
-            if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
-                std::string new_path = std::string(dir_path) + "/" + entry->d_name;
-                add_directory_to_playlist(new_path.c_str(), playlist_store);
-            }
-        }
-        else {
-            if (has_supported_extension(entry->d_name)) {
-                files.push_back(std::string(dir_path) + "/" + entry->d_name);
-            }
-        }
-    }
-    closedir(dir);
-
-    std::sort(files.begin(), files.end());
-
+    playlist_collect_dir_tracks(dir_path, &files);
     for (const auto& file_path : files) {
         playlist_append(playlist_store, file_path.c_str());
     }
@@ -932,6 +961,8 @@ void on_play_pause_clicked(GtkWidget *widget, gpointer data) {
 void on_stop_clicked(GtkWidget *widget, gpointer data) {
     (void)widget;
     AppData *app_data = (AppData*)data;
+    app_data->next_song_pending = false;
+    app_data->next_song_path.clear();
     app_data->backend->stop();
 }
 
@@ -1154,13 +1185,20 @@ void on_add_file_clicked(GtkWidget *widget, gpointer data) {
 
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         GSList *filenames = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(dialog));
+        std::vector<std::string> added;
         for (GSList *l = filenames; l != NULL; l = l->next) {
             char *file_path = (char*)l->data;
-            playlist_append(playlist_store, file_path);
+            added.push_back(file_path);
             g_free(file_path);
         }
         g_slist_free(filenames);
+        std::sort(added.begin(), added.end(), playlist_compare_nocase);
+        for (size_t i = 0; i < added.size(); ++i) {
+            playlist_append(playlist_store, added[i].c_str());
+        }
         queue_tag_scan(app_data, false);
+        save_active_custom_playlist(app_data);
+        save_state(app_data);
     }
 
     gtk_widget_destroy(dialog);
@@ -1179,9 +1217,13 @@ void on_add_folder_clicked(GtkWidget *widget, gpointer data) {
 
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         char *folder_path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
-        add_directory_to_playlist(folder_path, playlist_store);
-        queue_tag_scan(app_data, false);
-        g_free(folder_path);
+        if (folder_path) {
+            add_directory_to_playlist(folder_path, playlist_store);
+            queue_tag_scan(app_data, false);
+            save_active_custom_playlist(app_data);
+            save_state(app_data);
+            g_free(folder_path);
+        }
     }
 
     gtk_widget_destroy(dialog);
@@ -1195,10 +1237,323 @@ void on_clear_playlist_clicked(GtkWidget *widget, gpointer data) {
     // track, so clearing the list leaves whatever is playing unreachable -
     // audible, out of the list, and with next/prev and the play button no
     // longer able to touch it. The queue it came from is gone; so is it.
+    app_data->next_song_pending = false;
+    app_data->next_song_path.clear();
     app_data->backend->stop();
 
     gtk_list_store_clear(playlist_store);
     app_data->tag_scan_index = 0;  // the rows the scan was walking are gone
+    app_data->active_playlist_name.clear();
+    update_playlist_heading(app_data);
+    save_state(app_data);
+}
+
+static void load_tracks_into_main_playlist(AppData *app_data,
+                                           const std::vector<std::string> &tracks,
+                                           const std::string &playlist_name) {
+    app_data->next_song_pending = false;
+    app_data->next_song_path.clear();
+    app_data->backend->stop();
+    gtk_list_store_clear(app_data->playlist_store);
+    app_data->tag_scan_index = 0;
+
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        playlist_append(app_data->playlist_store, tracks[i].c_str());
+    }
+    app_data->active_playlist_name = playlist_name;
+    update_playlist_heading(app_data);
+
+    if (!tracks.empty()) {
+        GtkTreePath *path = gtk_tree_path_new_from_indices(0, -1);
+        if (path) {
+            gtk_tree_view_set_cursor(app_data->playlist_treeview, path, NULL, FALSE);
+            gtk_tree_path_free(path);
+        }
+    }
+    queue_tag_scan(app_data, true);
+    save_state(app_data);
+}
+
+static void create_new_playlist_flow(AppData *app_data) {
+    std::string name;
+    if (!show_keyboard_dialog(GTK_WINDOW(app_data->window),
+                              "New playlist", "Playlist name:", name, 50)) {
+        return;
+    }
+    name = playlist_trim(name);
+    if (name.empty()) {
+        playlist_notice(GTK_WINDOW(app_data->window), app_data->is_hires,
+                        "Playlist name cannot be empty.");
+        return;
+    }
+
+    std::vector<std::string> initial_selected;
+    SavedPlaylist existing;
+    std::string target_path;
+    if (playlist_find_by_name(name, &existing)) {
+        std::string msg = "A playlist named \"" + existing.name +
+                          "\" already exists.\nEdit its songs instead?";
+        if (!playlist_confirm(GTK_WINDOW(app_data->window), app_data->is_hires, msg)) {
+            return;
+        }
+        name = existing.name;
+        target_path = existing.path;
+        playlist_read_file(existing.path, NULL, &initial_selected);
+    } else {
+        target_path = playlist_unique_path_for_name(name);
+    }
+
+    std::vector<std::string> extra_tracks;
+    current_playlist_paths(app_data, &extra_tracks);
+    std::vector<std::string> library_tracks;
+    playlist_collect_library_tracks(music_folder(), extra_tracks, &library_tracks);
+    for (size_t i = 0; i < initial_selected.size(); ++i) {
+        if (!playlist_contains_path(library_tracks, initial_selected[i])) {
+            library_tracks.push_back(initial_selected[i]);
+        }
+    }
+    if (library_tracks.empty()) {
+        playlist_notice(GTK_WINDOW(app_data->window), app_data->is_hires,
+                        "No music files found in your music folder or current playlist.");
+        return;
+    }
+
+    std::vector<PlaylistPathLabel> known;
+    current_known_labels(app_data, &known);
+    std::vector<std::string> chosen;
+    if (show_playlist_editor_dialog(GTK_WINDOW(app_data->window), app_data->is_hires,
+                                    name, library_tracks, known, initial_selected, &chosen)) {
+        if (playlist_write_file(target_path, name, chosen)) {
+            load_tracks_into_main_playlist(app_data, chosen, name);
+        }
+    }
+}
+
+static void manage_playlists_flow(AppData *app_data) {
+    std::vector<std::string> extra_tracks;
+    current_playlist_paths(app_data, &extra_tracks);
+    std::vector<std::string> library_tracks;
+    playlist_collect_library_tracks(music_folder(), extra_tracks, &library_tracks);
+    std::vector<PlaylistPathLabel> known;
+    current_known_labels(app_data, &known);
+    bool active_tracks_changed = false;
+    bool active_renamed = false;
+
+    show_playlist_manager_dialog(GTK_WINDOW(app_data->window), app_data->is_hires,
+                                 library_tracks, known,
+                                 &app_data->active_playlist_name,
+                                 &active_tracks_changed, &active_renamed);
+
+    if (active_tracks_changed) {
+        if (app_data->active_playlist_name.empty()) {
+            update_playlist_heading(app_data);
+            save_state(app_data);
+        } else {
+            SavedPlaylist sp;
+            if (playlist_find_by_name(app_data->active_playlist_name, &sp)) {
+                std::vector<std::string> tracks;
+                playlist_read_file(sp.path, NULL, &tracks);
+                load_tracks_into_main_playlist(app_data, tracks, sp.name);
+            }
+        }
+    } else if (active_renamed) {
+        update_playlist_heading(app_data);
+        save_state(app_data);
+    }
+}
+
+enum PlaylistMenuCommand {
+    PMENU_CREATE = 0,
+    PMENU_SELECT,
+    PMENU_ALL_MUSIC,
+    PMENU_MANAGE,
+    PMENU_CLEAR
+};
+
+struct PlaylistMenuAction {
+    AppData *app_data;
+    PlaylistMenuCommand cmd;
+    std::string playlist_name;
+};
+
+static void free_playlist_menu_action(gpointer data) {
+    delete (PlaylistMenuAction*)data;
+}
+
+static gboolean run_playlist_menu_action_idle(gpointer data) {
+    PlaylistMenuAction *act = (PlaylistMenuAction*)data;
+    AppData *app_data = act->app_data;
+    app_data->playlist_action_idle_id = 0;
+
+    if (app_data->is_radio_mode || !kindle_dialog_stack.empty()) {
+        return FALSE;
+    }
+
+    switch (act->cmd) {
+        case PMENU_CREATE:
+            create_new_playlist_flow(app_data);
+            break;
+        case PMENU_SELECT: {
+            SavedPlaylist sp;
+            if (playlist_find_by_name(act->playlist_name, &sp)) {
+                std::vector<std::string> tracks;
+                playlist_read_file(sp.path, NULL, &tracks);
+                load_tracks_into_main_playlist(app_data, tracks, sp.name);
+            }
+            break;
+        }
+        case PMENU_ALL_MUSIC: {
+            std::vector<std::string> tracks;
+            playlist_collect_dir_tracks(music_folder(), &tracks);
+            load_tracks_into_main_playlist(app_data, tracks, "");
+            break;
+        }
+        case PMENU_MANAGE:
+            manage_playlists_flow(app_data);
+            break;
+        case PMENU_CLEAR:
+            on_clear_playlist_clicked(NULL, app_data);
+            break;
+    }
+
+    return FALSE;
+}
+
+static void on_playlist_menu_item_activate(GtkMenuItem *, gpointer data) {
+    PlaylistMenuAction *src = (PlaylistMenuAction*)data;
+    AppData *app_data = src->app_data;
+    if (app_data->playlist_menu) {
+        gtk_menu_popdown(GTK_MENU(app_data->playlist_menu));
+    }
+    if (app_data->is_radio_mode || app_data->playlist_action_idle_id > 0 ||
+        !kindle_dialog_stack.empty()) {
+        return;
+    }
+    // Run modal dialogs only after GtkMenu finishes releasing its pointer grab.
+    PlaylistMenuAction *copy = new PlaylistMenuAction(*src);
+    app_data->playlist_action_idle_id =
+        g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, run_playlist_menu_action_idle,
+                        copy, free_playlist_menu_action);
+}
+
+static void on_playlist_menu_action_destroy(GtkWidget *, gpointer data) {
+    delete (PlaylistMenuAction*)data;
+}
+
+static void apply_playlist_menu_style(bool is_hires) {
+    static bool applied = false;
+    if (applied) return;
+    applied = true;
+
+    char rc[512];
+    snprintf(rc, sizeof(rc),
+             "style \"kinamp-menu\" {\n"
+             "  font_name = \"%s\"\n"
+             "  GtkMenu::vertical-padding = %d\n"
+             "  GtkMenuItem::horizontal-padding = %d\n"
+             "}\n"
+             "widget \"*kinamp-playlist-menu*\" style \"kinamp-menu\"\n",
+             is_hires ? "Sans 14" : "Sans 10",
+             is_hires ? 8 : 4,
+             is_hires ? 18 : 10);
+    gtk_rc_parse_string(rc);
+}
+
+static void position_playlist_menu(GtkMenu *menu, gint *x, gint *y, gboolean *push_in, gpointer data) {
+    GtkWidget *button = GTK_WIDGET(data);
+    GdkWindow *win = gtk_widget_get_window(button);
+    if (!win) {
+        *push_in = TRUE;
+        return;
+    }
+    gint wx = 0, wy = 0;
+    gdk_window_get_origin(win, &wx, &wy);
+    GtkAllocation alloc;
+    gtk_widget_get_allocation(button, &alloc);
+    GtkRequisition req;
+    gtk_widget_size_request(GTK_WIDGET(menu), &req);
+
+    GdkScreen *screen = gtk_widget_get_screen(button);
+    gint sw = gdk_screen_get_width(screen);
+    gint sh = gdk_screen_get_height(screen);
+
+    *x = wx + alloc.x;
+    *y = wy + alloc.y - req.height;
+    if (*x + req.width > sw) *x = sw - req.width;
+    if (*x < 0) *x = 0;
+    if (*y + req.height > sh) *y = sh - req.height;
+    if (*y < 0) *y = 0;
+    *push_in = TRUE;
+}
+
+static void add_playlist_menu_item(GtkWidget *menu, AppData *app_data,
+                                   const std::string &label,
+                                   PlaylistMenuCommand cmd,
+                                   const std::string &playlist_name) {
+    GtkWidget *item = gtk_menu_item_new_with_label(label.c_str());
+    GtkWidget *lbl = gtk_bin_get_child(GTK_BIN(item));
+    if (lbl) {
+        set_label_font(lbl, app_data->is_hires ? "Sans 14" : "Sans 10");
+        gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+        gtk_label_set_max_width_chars(GTK_LABEL(lbl), 34);
+        gtk_misc_set_alignment(GTK_MISC(lbl), 0.0, 0.5);
+    }
+    gtk_widget_set_size_request(item, -1, app_data->is_hires ? 56 : 34);
+
+    PlaylistMenuAction *act = new PlaylistMenuAction();
+    act->app_data = app_data;
+    act->cmd = cmd;
+    act->playlist_name = playlist_name;
+
+    g_signal_connect(item, "activate", G_CALLBACK(on_playlist_menu_item_activate), act);
+    g_signal_connect(item, "destroy", G_CALLBACK(on_playlist_menu_action_destroy), act);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+}
+
+void on_playlist_menu_clicked(GtkWidget *widget, gpointer data) {
+    AppData *app_data = (AppData*)data;
+    if (app_data->is_radio_mode || app_data->playlist_action_idle_id > 0 ||
+        !kindle_dialog_stack.empty()) {
+        return;
+    }
+    apply_playlist_menu_style(app_data->is_hires);
+
+    if (app_data->playlist_menu) {
+        gtk_widget_destroy(app_data->playlist_menu);
+        app_data->playlist_menu = NULL;
+    }
+
+    GtkWidget *menu = gtk_menu_new();
+    gtk_widget_set_name(menu, "kinamp-playlist-menu");
+    app_data->playlist_menu = menu;
+
+    add_playlist_menu_item(menu, app_data, "+ Create new playlist...", PMENU_CREATE, "");
+
+    std::vector<SavedPlaylist> saved;
+    playlist_list_all(&saved);
+    if (!saved.empty()) {
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+        for (size_t i = 0; i < saved.size(); ++i) {
+            bool is_active = (!app_data->active_playlist_name.empty() &&
+                              g_ascii_strcasecmp(app_data->active_playlist_name.c_str(),
+                                                 saved[i].name.c_str()) == 0);
+            char buf[64];
+            snprintf(buf, sizeof(buf), " (%zu)", saved[i].track_count);
+            std::string label = (is_active ? "✓ " : "") + saved[i].name + buf;
+            add_playlist_menu_item(menu, app_data, label, PMENU_SELECT, saved[i].name);
+        }
+    }
+
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+    add_playlist_menu_item(menu, app_data, "All Music", PMENU_ALL_MUSIC, "");
+    if (!saved.empty()) {
+        add_playlist_menu_item(menu, app_data, "Manage playlists...", PMENU_MANAGE, "");
+    }
+    add_playlist_menu_item(menu, app_data, "Clear current list", PMENU_CLEAR, "");
+
+    gtk_widget_show_all(menu);
+    gtk_menu_popup(GTK_MENU(menu), NULL, NULL, position_playlist_menu, widget,
+                   0, gtk_get_current_event_time());
 }
 void on_save_clicked(GtkWidget *widget, gpointer data) {
     (void)widget;
@@ -1291,6 +1646,12 @@ void on_manage_stations_clicked(GtkWidget *widget, gpointer data) {
 void on_switch_mode_clicked(GtkWidget *widget, gpointer data) {
     (void)widget;
     AppData *app_data = (AppData*)data;
+    app_data->next_song_pending = false;
+    app_data->next_song_path.clear();
+    if (app_data->playlist_action_idle_id > 0) {
+        g_source_remove(app_data->playlist_action_idle_id);
+        app_data->playlist_action_idle_id = 0;
+    }
     app_data->backend->stop(); 
 
     if (app_data->is_radio_mode) {
@@ -1299,8 +1660,10 @@ void on_switch_mode_clicked(GtkWidget *widget, gpointer data) {
         set_button_icon(app_data->switch_mode_button, app_data->is_hires ? radio_icon : radio_icon_lr);
         gtk_widget_show(app_data->music_action_hbox);
         gtk_widget_hide(app_data->radio_action_hbox);
+        gtk_widget_show(app_data->lyrics_button);
         gtk_tree_view_set_model(app_data->playlist_treeview, GTK_TREE_MODEL(app_data->playlist_store));
         bind_list_column(app_data, PLAYLIST_COL_DISPLAY, "Track");
+        update_playlist_heading(app_data);
 
         save_radio_stations(app_data);
         // We could restore selection here if we saved it in AppData
@@ -1308,11 +1671,16 @@ void on_switch_mode_clicked(GtkWidget *widget, gpointer data) {
         // Switch to Radio
         save_state(app_data); 
         app_data->is_radio_mode = true;
+        if (app_data->playlist_menu) {
+            gtk_menu_popdown(GTK_MENU(app_data->playlist_menu));
+        }
         set_button_icon(app_data->switch_mode_button, app_data->is_hires ? musiclibrary_icon : musiclibrary_icon_lr);
         gtk_widget_hide(app_data->music_action_hbox);
         gtk_widget_show(app_data->radio_action_hbox);
+        gtk_widget_hide(app_data->lyrics_button);
         gtk_tree_view_set_model(app_data->playlist_treeview, GTK_TREE_MODEL(app_data->radio_store));
         bind_list_column(app_data, RADIO_COL_NAME, "Station");
+        update_playlist_heading(app_data);
     }
 }
 
@@ -1377,6 +1745,7 @@ static GtkWidget* create_sleep_delta_button(SleepDialogData *sd, const char *lab
 
 void on_sleep_clicked(GtkWidget *widget, gpointer data) {
     AppData *app_data = (AppData*)data;
+    if (!kindle_dialog_stack.empty() || app_data->playlist_action_idle_id > 0) return;
 
     apply_big_radio_style(app_data->is_hires);
 
@@ -1453,9 +1822,9 @@ void on_sleep_clicked(GtkWidget *widget, gpointer data) {
             break;
     }
 
-    gtk_widget_show_all(vbox);
+    kindle_dialog_show(dialog);
 
-    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+    if (kindle_dialog_run(dialog) == GTK_RESPONSE_ACCEPT) {
         app_data->sleep_minutes = sd.minutes;
         if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(radio_timer))) {
             app_data->sleep_mode = SLEEP_TIMER;
@@ -1470,7 +1839,7 @@ void on_sleep_clicked(GtkWidget *widget, gpointer data) {
         }
     }
 
-    gtk_widget_destroy(dialog);
+    kindle_dialog_destroy(dialog);
 }
 
 // --------------------------------------------------------- About / update check
@@ -1664,8 +2033,9 @@ static void on_check_updates_clicked(GtkWidget *widget, gpointer data) {
                                                 GTK_BUTTONS_YES_NO,
                                                 "%s", question.c_str());
     gtk_window_set_title(GTK_WINDOW(confirm), "L:D_N:dialog_ID:com.kbarni.kinamp");
-    gint answer = gtk_dialog_run(GTK_DIALOG(confirm));
-    gtk_widget_destroy(confirm);
+    kindle_dialog_show(confirm);
+    gint answer = kindle_dialog_run(confirm);
+    kindle_dialog_destroy(confirm);
 
     if (answer == GTK_RESPONSE_YES) {
         ad->download_url = url;
@@ -1680,6 +2050,7 @@ static void on_check_updates_clicked(GtkWidget *widget, gpointer data) {
 
 void on_info_clicked(GtkWidget *widget, gpointer data) {
     AppData *app_data = (AppData*)data;
+    if (!kindle_dialog_stack.empty() || app_data->playlist_action_idle_id > 0) return;
 
     GtkWidget *dialog = gtk_dialog_new_with_buttons("L:D_N:dialog_ID:com.kbarni.kinamp",
                                                     GTK_WINDOW(gtk_widget_get_toplevel(widget)),
@@ -1729,9 +2100,9 @@ void on_info_clicked(GtkWidget *widget, gpointer data) {
 
     g_signal_connect(update_button, "clicked", G_CALLBACK(on_check_updates_clicked), &ad);
 
-    gtk_widget_show_all(vbox);
-    gtk_dialog_run(GTK_DIALOG(dialog));
-    gtk_widget_destroy(dialog);
+    kindle_dialog_show(dialog);
+    kindle_dialog_run(dialog);
+    kindle_dialog_destroy(dialog);
 
     if (ad.install_requested) {
         if (launch_updater(ad.download_url, ad.new_version)) {
@@ -1741,6 +2112,304 @@ void on_info_clicked(GtkWidget *widget, gpointer data) {
             showLipcDialog("KinAMP", "Could not start the update.");
         }
     }
+}
+
+// ---------------------------------------------------------------- Lyrics view
+
+struct LyricsDialogData {
+    GtkWidget *dialog;
+    GtkAdjustment *vadj;
+    GtkWidget *prev_button;
+    GtkWidget *next_button;
+    GtkWidget *page_label;
+};
+
+static std::string current_music_track_path(AppData *app_data) {
+    if (app_data->is_radio_mode) return "";
+
+    if (app_data->backend->is_playing || app_data->backend->is_paused) {
+        const char *cur = app_data->backend->get_current_filepath();
+        if (cur && cur[0] != '\0') return std::string(cur);
+    }
+
+    GtkTreeSelection *selection = gtk_tree_view_get_selection(app_data->playlist_treeview);
+    GtkTreeModel *model = NULL;
+    GtkTreeIter iter;
+    if (gtk_tree_selection_get_selected(selection, &model, &iter)) {
+        gchar *path = NULL;
+        gtk_tree_model_get(model, &iter, PLAYLIST_COL_PATH, &path, -1);
+        if (path) {
+            std::string result(path);
+            g_free(path);
+            return result;
+        }
+    }
+    return "";
+}
+
+static std::string expected_lrc_filename(const std::string &audio_path) {
+    std::string name = playlist_file_name_of(audio_path.c_str());
+    size_t dot = name.find_last_of('.');
+    if (dot != std::string::npos) name = name.substr(0, dot);
+    return name + ".lrc";
+}
+
+static std::string ensure_valid_utf8(const std::string &text) {
+    if (g_utf8_validate(text.c_str(), (gssize)text.size(), NULL)) {
+        return text;
+    }
+    gchar *converted = g_convert(text.c_str(), (gssize)text.size(),
+                                 "UTF-8", "ISO-8859-1", NULL, NULL, NULL);
+    if (!converted) return "";
+    std::string out(converted);
+    g_free(converted);
+    return out;
+}
+
+static void show_lyrics_notice(GtkWidget *parent, bool is_hires, const std::string &msg) {
+    GtkWidget *dialog = gtk_dialog_new_with_buttons(
+        KINAMP_DIALOG_TITLE,
+        GTK_WINDOW(gtk_widget_get_toplevel(parent)),
+        GTK_DIALOG_MODAL,
+        NULL);
+    gtk_container_set_border_width(GTK_CONTAINER(dialog), is_hires ? 16 : 8);
+
+    GtkWidget *content_area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    GtkWidget *vbox = gtk_vbox_new(FALSE, is_hires ? 12 : 6);
+    gtk_container_set_border_width(GTK_CONTAINER(vbox), is_hires ? 20 : 10);
+    gtk_container_add(GTK_CONTAINER(content_area), vbox);
+
+    GtkWidget *label = gtk_label_new(msg.c_str());
+    gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_justify(GTK_LABEL(label), GTK_JUSTIFY_CENTER);
+    set_label_font(label, is_hires ? "Sans 14" : "Sans 10");
+    gtk_box_pack_start(GTK_BOX(vbox), label, TRUE, TRUE, 8);
+
+    GtkWidget *ok_button = gtk_dialog_add_button(GTK_DIALOG(dialog), "OK", GTK_RESPONSE_ACCEPT);
+    set_label_font(gtk_bin_get_child(GTK_BIN(ok_button)), is_hires ? "Sans 13" : "Sans 9");
+    gtk_widget_set_size_request(ok_button, is_hires ? 140 : 80, is_hires ? 56 : 32);
+
+    kindle_dialog_show(dialog);
+    kindle_dialog_run(dialog);
+    kindle_dialog_destroy(dialog);
+}
+
+static double lyrics_page_step(GtkAdjustment *vadj) {
+    double page = gtk_adjustment_get_page_size(vadj);
+    return (page > 40.0) ? (page * 0.85) : page;
+}
+
+static void lyrics_update_paging(LyricsDialogData *ld) {
+    double lower = gtk_adjustment_get_lower(ld->vadj);
+    double upper = gtk_adjustment_get_upper(ld->vadj);
+    double page = gtk_adjustment_get_page_size(ld->vadj);
+    double val = gtk_adjustment_get_value(ld->vadj);
+    double max_val = (upper > page) ? (upper - page) : lower;
+    double step = lyrics_page_step(ld->vadj);
+
+    bool can_prev = (val > lower + 1.0);
+    bool can_next = (val < max_val - 1.0);
+    gtk_widget_set_sensitive(ld->prev_button, can_prev ? TRUE : FALSE);
+    gtk_widget_set_sensitive(ld->next_button, can_next ? TRUE : FALSE);
+
+    int total_pages = 1;
+    int cur_page = 1;
+    if (step > 1.0 && max_val > lower + 1.0) {
+        total_pages = (int)std::ceil((max_val - lower) / step) + 1;
+        if (!can_next) {
+            cur_page = total_pages;
+        } else {
+            cur_page = (int)((val - lower) / step + 0.5) + 1;
+            if (cur_page < 1) cur_page = 1;
+            if (cur_page > total_pages) cur_page = total_pages;
+        }
+    }
+
+    char buf[32];
+    snprintf(buf, sizeof(buf), "Page %d / %d", cur_page, total_pages);
+    gtk_label_set_text(GTK_LABEL(ld->page_label), buf);
+}
+
+static void on_lyrics_adj_changed(GtkAdjustment *adj, gpointer data) {
+    (void)adj;
+    lyrics_update_paging((LyricsDialogData*)data);
+}
+
+static void on_lyrics_page_clicked(GtkWidget *widget, gpointer data) {
+    LyricsDialogData *ld = (LyricsDialogData*)data;
+    int delta = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "page_delta"));
+
+    double lower = gtk_adjustment_get_lower(ld->vadj);
+    double upper = gtk_adjustment_get_upper(ld->vadj);
+    double page = gtk_adjustment_get_page_size(ld->vadj);
+    double max_val = (upper > page) ? (upper - page) : lower;
+    double step = lyrics_page_step(ld->vadj);
+    if (step <= 0.0) return;
+
+    double target = gtk_adjustment_get_value(ld->vadj) + delta * step;
+    if (target < lower) target = lower;
+    if (target > max_val) target = max_val;
+    gtk_adjustment_set_value(ld->vadj, target);
+}
+
+static void on_lyrics_close_clicked(GtkWidget *widget, gpointer data) {
+    (void)widget;
+    gtk_dialog_response(GTK_DIALOG(data), GTK_RESPONSE_ACCEPT);
+}
+
+void on_lyrics_clicked(GtkWidget *widget, gpointer data) {
+    AppData *app_data = (AppData*)data;
+    if (app_data->is_radio_mode || !kindle_dialog_stack.empty() ||
+        app_data->playlist_action_idle_id > 0) {
+        return;
+    }
+
+    std::string track_path = current_music_track_path(app_data);
+    if (track_path.empty()) {
+        show_lyrics_notice(widget, app_data->is_hires,
+                           "No song is currently playing or selected.");
+        return;
+    }
+
+    std::string raw_lyrics;
+    std::string lrc_path;
+    if (!load_lrc_lyrics(track_path, &raw_lyrics, &lrc_path)) {
+        std::string msg = "No lyrics file (.lrc) found.\n\nExpected:\n" +
+                          expected_lrc_filename(track_path);
+        show_lyrics_notice(widget, app_data->is_hires, msg);
+        return;
+    }
+
+    std::string utf8_lyrics = ensure_valid_utf8(raw_lyrics);
+    if (utf8_lyrics.empty()) {
+        std::string msg = "The lyrics file is empty or unreadable:\n" +
+                          playlist_file_name_of(lrc_path.c_str());
+        show_lyrics_notice(widget, app_data->is_hires, msg);
+        return;
+    }
+
+    GdkScreen *screen = gdk_screen_get_default();
+    gint sw = gdk_screen_get_width(screen);
+    gint sh = gdk_screen_get_height(screen);
+
+    GtkWidget *dialog = gtk_dialog_new_with_buttons(
+        KINAMP_DIALOG_TITLE,
+        GTK_WINDOW(gtk_widget_get_toplevel(widget)),
+        GTK_DIALOG_MODAL,
+        NULL);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), sw - 40, sh - 100);
+    gtk_container_set_border_width(GTK_CONTAINER(dialog), app_data->is_hires ? 16 : 8);
+
+    GtkWidget *content_area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    GtkWidget *vbox = gtk_vbox_new(FALSE, app_data->is_hires ? 10 : 5);
+    gtk_container_add(GTK_CONTAINER(content_area), vbox);
+
+    std::string heading_text =
+        (app_data->backend->is_playing || app_data->backend->is_paused)
+            ? now_playing_label(app_data->backend, track_path.c_str())
+            : playlist_file_name_of(track_path.c_str());
+    GtkWidget *heading = gtk_label_new(heading_text.c_str());
+    gtk_label_set_ellipsize(GTK_LABEL(heading), PANGO_ELLIPSIZE_END);
+    set_label_font(heading, app_data->is_hires ? "Sans Bold 15" : "Sans Bold 10");
+    gtk_box_pack_start(GTK_BOX(vbox), heading, FALSE, FALSE, 2);
+
+    GtkWidget *frame = gtk_frame_new(NULL);
+    gtk_frame_set_shadow_type(GTK_FRAME(frame), GTK_SHADOW_IN);
+    gtk_box_pack_start(GTK_BOX(vbox), frame, TRUE, TRUE, 0);
+
+    GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    playlist_widen_scrollbar(scrolled, app_data->is_hires);
+    gtk_container_add(GTK_CONTAINER(frame), scrolled);
+
+    GtkWidget *text_view = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(text_view), FALSE);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(text_view), FALSE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(text_view), GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(text_view), app_data->is_hires ? 16 : 8);
+    gtk_text_view_set_right_margin(GTK_TEXT_VIEW(text_view), app_data->is_hires ? 16 : 8);
+    gtk_text_view_set_pixels_above_lines(GTK_TEXT_VIEW(text_view), app_data->is_hires ? 6 : 3);
+    set_label_font(text_view, app_data->is_hires ? "Sans 15" : "Sans 10");
+
+    GdkColor white = {0, 0xFFFF, 0xFFFF, 0xFFFF};
+    GdkColor black = {0, 0, 0, 0};
+    gtk_widget_modify_base(text_view, GTK_STATE_NORMAL, &white);
+    gtk_widget_modify_text(text_view, GTK_STATE_NORMAL, &black);
+
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(text_view));
+    gtk_text_buffer_set_text(buffer, utf8_lyrics.c_str(), (gint)utf8_lyrics.size());
+    gtk_container_add(GTK_CONTAINER(scrolled), text_view);
+
+    GtkWidget *nav_hbox = gtk_hbox_new(FALSE, app_data->is_hires ? 10 : 5);
+    gtk_box_pack_start(GTK_BOX(vbox), nav_hbox, FALSE, FALSE, 2);
+
+    GtkWidget *prev_button = gtk_button_new_with_label("▲ Prev");
+    GtkWidget *next_button = gtk_button_new_with_label("▼ Next");
+    GtkWidget *page_label = gtk_label_new("Page 1 / 1");
+    GtkWidget *close_button = gtk_button_new_with_label("Close");
+
+    const char *btn_font = app_data->is_hires ? "Sans 13" : "Sans 9";
+    set_label_font(gtk_bin_get_child(GTK_BIN(prev_button)), btn_font);
+    set_label_font(gtk_bin_get_child(GTK_BIN(next_button)), btn_font);
+    set_label_font(page_label, btn_font);
+    set_label_font(gtk_bin_get_child(GTK_BIN(close_button)), btn_font);
+
+    int btn_h = app_data->is_hires ? 56 : 32;
+    gtk_widget_set_size_request(prev_button, app_data->is_hires ? 140 : 80, btn_h);
+    gtk_widget_set_size_request(next_button, app_data->is_hires ? 140 : 80, btn_h);
+    gtk_widget_set_size_request(close_button, app_data->is_hires ? 140 : 80, btn_h);
+
+    gtk_box_pack_start(GTK_BOX(nav_hbox), prev_button, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_hbox), page_label, FALSE, FALSE, 10);
+    gtk_box_pack_start(GTK_BOX(nav_hbox), next_button, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_hbox), gtk_label_new(""), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_hbox), close_button, FALSE, FALSE, 0);
+
+    LyricsDialogData ld;
+    ld.dialog = dialog;
+    ld.vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scrolled));
+    ld.prev_button = prev_button;
+    ld.next_button = next_button;
+    ld.page_label = page_label;
+
+    g_object_set_data(G_OBJECT(prev_button), "page_delta", GINT_TO_POINTER(-1));
+    g_object_set_data(G_OBJECT(next_button), "page_delta", GINT_TO_POINTER(1));
+    g_signal_connect(prev_button, "clicked", G_CALLBACK(on_lyrics_page_clicked), &ld);
+    g_signal_connect(next_button, "clicked", G_CALLBACK(on_lyrics_page_clicked), &ld);
+    g_signal_connect(close_button, "clicked", G_CALLBACK(on_lyrics_close_clicked), dialog);
+    g_signal_connect(ld.vadj, "changed", G_CALLBACK(on_lyrics_adj_changed), &ld);
+    g_signal_connect(ld.vadj, "value-changed", G_CALLBACK(on_lyrics_adj_changed), &ld);
+
+    kindle_dialog_show(dialog);
+    lyrics_update_paging(&ld);
+    kindle_dialog_run(dialog);
+    g_signal_handlers_disconnect_by_data(ld.vadj, &ld);
+    kindle_dialog_destroy(dialog);
+}
+
+static void apply_wide_scrollbar_style(bool is_hires) {
+    static bool applied = false;
+    if (applied) return;
+    applied = true;
+
+    char rc[512];
+    snprintf(rc, sizeof(rc),
+             "style \"kinamp-vscrollbar\" {\n"
+             "  GtkRange::slider-width = %d\n"
+             "  GtkRange::stepper-size = %d\n"
+             "  GtkScrollbar::min-slider-length = %d\n"
+             "}\n"
+             "class \"GtkVScrollbar\" style \"kinamp-vscrollbar\"\n"
+             "style \"kinamp-scrolled\" {\n"
+             "  GtkScrolledWindow::scrollbar-spacing = %d\n"
+             "}\n"
+             "class \"GtkScrolledWindow\" style \"kinamp-scrolled\"\n",
+             is_hires ? 44 : 24,
+             is_hires ? 44 : 24,
+             is_hires ? 64 : 36,
+             is_hires ? 6 : 3);
+    gtk_rc_parse_string(rc);
 }
 
 int main(int argc, char* argv[]) {
@@ -1754,6 +2423,7 @@ int main(int argc, char* argv[]) {
     gint height = gdk_screen_get_height(screen);
     app_data.is_hires = (width >= 1000);
     g_print("Detected resolution: %dx%d, using %s mode\n", width, height, (app_data.is_hires?"High res":"Low res"));
+    apply_wide_scrollbar_style(app_data.is_hires);
 
     app_data.backend = &backend;
     app_data.current_strategy = NORMAL;
@@ -1769,6 +2439,10 @@ int main(int argc, char* argv[]) {
     app_data.sleep_quit_pending = false;
     app_data.tag_scan_idle_id = 0;
     app_data.tag_scan_index = 0;
+    app_data.lyrics_button = NULL;
+    app_data.playlist_heading_label = NULL;
+    app_data.playlist_menu = NULL;
+    app_data.playlist_action_idle_id = 0;
 
     backend.set_eos_callback(on_eos_cb, &app_data);
     backend.set_error_callback(on_error_cb, &app_data);
@@ -1814,8 +2488,15 @@ int main(int argc, char* argv[]) {
 
     GtkWidget *song_title_label = gtk_label_new("No song playing");
     app_data.song_title_label = GTK_LABEL(song_title_label);
+    gtk_label_set_ellipsize(app_data.song_title_label, PANGO_ELLIPSIZE_END);
     set_label_font(song_title_label, app_data.is_hires ? "Sans 14" : "Sans 10");
     gtk_box_pack_start(GTK_BOX(info_hbox), song_title_label, TRUE, TRUE, 0);
+
+    GtkWidget *lyrics_button = gtk_button_new_with_label("Lyrics");
+    app_data.lyrics_button = lyrics_button;
+    set_label_font(gtk_bin_get_child(GTK_BIN(lyrics_button)), app_data.is_hires ? "Sans 12" : "Sans 9");
+    g_signal_connect(lyrics_button, "clicked", G_CALLBACK(on_lyrics_clicked), &app_data);
+    gtk_box_pack_start(GTK_BOX(info_hbox), lyrics_button, FALSE, FALSE, 0);
 
     GtkWidget *separator = gtk_hseparator_new();
     gtk_widget_set_size_request(separator, -1, app_data.is_hires ? 10 : 5);
@@ -1891,8 +2572,10 @@ int main(int argc, char* argv[]) {
     gtk_box_pack_start(GTK_BOX(controls_hbox), app_data.volume_slider, FALSE, FALSE, 5);
 
 
-    GtkWidget *playlist_label = gtk_label_new("<b>Playlist</b>"); 
+    GtkWidget *playlist_label = gtk_label_new("<b>Playlist</b>");
+    app_data.playlist_heading_label = playlist_label;
     gtk_label_set_use_markup(GTK_LABEL(playlist_label), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(playlist_label), PANGO_ELLIPSIZE_END);
     gtk_box_pack_start(GTK_BOX(main_vbox), playlist_label, FALSE, FALSE, 5); 
 
     GtkWidget *playlist_frame = gtk_frame_new(NULL);
@@ -1900,7 +2583,8 @@ int main(int argc, char* argv[]) {
     gtk_box_pack_start(GTK_BOX(main_vbox), playlist_frame, TRUE, TRUE, 0);
 
     GtkWidget *scrolled_window = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled_window), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled_window), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    playlist_widen_scrollbar(scrolled_window, app_data.is_hires);
     gtk_container_add(GTK_CONTAINER(playlist_frame), scrolled_window);
 
     // Initialize stores
@@ -1917,6 +2601,7 @@ int main(int argc, char* argv[]) {
                      G_CALLBACK(on_playlist_row_activated), &app_data);
 
     GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
+    g_object_set(renderer, "ellipsize", PANGO_ELLIPSIZE_END, NULL);
     GtkTreeViewColumn *column = gtk_tree_view_column_new();
     gtk_tree_view_column_pack_start(column, renderer, TRUE);
     gtk_tree_view_append_column(GTK_TREE_VIEW(playlist_treeview), column);
@@ -1942,7 +2627,7 @@ int main(int argc, char* argv[]) {
 
     GtkWidget *add_file_button = create_button_from_icon(app_data.is_hires ? song_add_icon : song_add_icon_lr, btn_padding);
     GtkWidget *add_folder_button = create_button_from_icon(app_data.is_hires ? folder_add_icon : folder_add_icon_lr, btn_padding);
-    GtkWidget *clear_playlist_button = create_button_from_icon(app_data.is_hires ? playlist_clear_icon : playlist_clear_icon_lr, btn_padding);
+    GtkWidget *playlist_button = create_button_from_icon(app_data.is_hires ? playlist_icon : playlist_icon_lr, btn_padding);
 /*    GtkWidget *save_button = gtk_button_new_with_label("Save");
     gtk_container_set_border_width(GTK_CONTAINER(save_button), 5);
     GtkWidget *load_button = gtk_button_new_with_label("Load");
@@ -1950,13 +2635,13 @@ int main(int argc, char* argv[]) {
 
     g_signal_connect(add_file_button, "clicked", G_CALLBACK(on_add_file_clicked), &app_data);
     g_signal_connect(add_folder_button, "clicked", G_CALLBACK(on_add_folder_clicked), &app_data);
-    g_signal_connect(clear_playlist_button, "clicked", G_CALLBACK(on_clear_playlist_clicked), &app_data);
+    g_signal_connect(playlist_button, "clicked", G_CALLBACK(on_playlist_menu_clicked), &app_data);
 /*    g_signal_connect(save_button, "clicked", G_CALLBACK(on_save_clicked), &app_data);
     g_signal_connect(load_button, "clicked", G_CALLBACK(on_load_clicked), &app_data);*/
 
     gtk_box_pack_start(GTK_BOX(app_data.music_action_hbox), add_file_button, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(app_data.music_action_hbox), add_folder_button, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(app_data.music_action_hbox), clear_playlist_button, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(app_data.music_action_hbox), playlist_button, FALSE, FALSE, 0);
 
 /*    GtkWidget *align_save_load = gtk_alignment_new(1, 0.5, 0, 0);
     GtkWidget *save_load_hbox = gtk_hbox_new(FALSE, 5);
@@ -1998,9 +2683,11 @@ int main(int argc, char* argv[]) {
     if (app_data.is_radio_mode) {
         gtk_widget_hide(app_data.music_action_hbox);
         gtk_widget_show(app_data.radio_action_hbox);
+        gtk_widget_hide(app_data.lyrics_button);
     } else {
         gtk_widget_show(app_data.music_action_hbox);
         gtk_widget_hide(app_data.radio_action_hbox);
+        gtk_widget_show(app_data.lyrics_button);
     }
 
     g_timeout_add(500, update_progress_cb, &app_data);

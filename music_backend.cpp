@@ -388,7 +388,7 @@ static ma_result StreamVFS_onInfo(ma_vfs* pVFS, ma_vfs_file file, ma_file_info* 
 // Decoder Implementation
 // =================================================================================
 
-Decoder::Decoder() : stop_flag(false), running(false), thread_id(0), volume(1.0), on_error_callback(NULL), error_user_data(NULL), on_metadata_callback(NULL), metadata_user_data(NULL), last_stream_title(""), current_stream_pid(0), current_stream_fd(-1) {
+Decoder::Decoder() : stop_flag(false), running(false), paused(false), seek_reset_to_zero(false), frames_written(0), thread_id(0), volume(1.0), on_error_callback(NULL), error_user_data(NULL), on_metadata_callback(NULL), metadata_user_data(NULL), last_stream_title(""), current_stream_pid(0), current_stream_fd(-1) {
     unlink(PIPE_PATH);
     if (mkfifo(PIPE_PATH, 0666) == -1) {
         perror("Decoder: Failed to create named pipe");
@@ -404,6 +404,78 @@ void Decoder::set_volume(double vol) {
     volume = vol;
 }
 
+void Decoder::set_paused(bool pause_state) {
+    paused = pause_state;
+}
+
+bool Decoder::is_paused() const {
+    return paused;
+}
+
+uint64_t Decoder::get_frames_written() const {
+    return frames_written.load();
+}
+
+bool Decoder::consume_seek_reset() {
+    return seek_reset_to_zero.exchange(false);
+}
+
+static int open_audio_pipe() {
+    int fd = open(PIPE_PATH, O_WRONLY);
+    if (fd == -1) {
+        perror("Decoder: Failed to open pipe");
+        return -1;
+    }
+#ifdef F_SETPIPE_SZ
+    // Keep the FIFO small (~185 ms at 44.1 kHz stereo) so start/pause/volume
+    // latency stays low instead of queueing up 64 KB+ in the kernel.
+    fcntl(fd, F_SETPIPE_SZ, 32768);
+#endif
+    return fd;
+}
+
+bool Decoder::write_all(int fd, const void* buf, size_t len) {
+    const unsigned char* p = static_cast<const unsigned char*>(buf);
+    size_t remaining = len;
+    while (remaining > 0) {
+        if (stop_flag) return false;
+        ssize_t n = write(fd, p, remaining);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EPIPE) perror("Decoder: write error");
+            return false;
+        }
+        if (n == 0) return false;
+        p += n;
+        remaining -= (size_t)n;
+    }
+    return true;
+}
+
+bool Decoder::wait_while_paused(int fd) {
+    static const int16_t silence[1024 * 2] = {0};
+    while (!stop_flag && paused) {
+        if (!write_all(fd, silence, sizeof(silence))) {
+            return false;
+        }
+    }
+    return !stop_flag;
+}
+
+bool Decoder::emit_pcm(int fd, int16_t* samples, size_t sample_count, size_t frame_count) {
+    double vol = volume.load();
+    if (vol != 1.0) {
+        for (size_t i = 0; i < sample_count; ++i) {
+            samples[i] = (int16_t)(samples[i] * vol);
+        }
+    }
+    if (!write_all(fd, samples, sample_count * sizeof(int16_t))) {
+        return false;
+    }
+    frames_written += (uint64_t)frame_count;
+    return true;
+}
+
 bool Decoder::start(const char* filepath, int start_time) {
     if (running) {
         stop();
@@ -412,6 +484,9 @@ bool Decoder::start(const char* filepath, int start_time) {
     current_filepath = filepath;
     this->start_time = start_time;
     stop_flag = false;
+    paused = false;
+    seek_reset_to_zero = false;
+    frames_written = 0;
     running = true;
     last_stream_title.clear();
 
@@ -510,31 +585,40 @@ void Decoder::decode_loop() {
     InputType inputType = detect_input_type(current_filepath.c_str());
     AudioFormat format = detect_format(current_filepath.c_str(), inputType);
 
+    bool pipe_handled = false;
     if (inputType == InputType::STREAM) {
-        decode_stream(current_filepath.c_str());
+        pipe_handled = decode_stream(current_filepath.c_str());
     } else if (format == AudioFormat::M4B_AAC) {
-        decode_mp4_file(current_filepath.c_str(), start_time);
+        pipe_handled = decode_mp4_file(current_filepath.c_str(), start_time);
     } else if (format == AudioFormat::MINIAUDIO) {
-        decode_miniaudio(current_filepath.c_str(), start_time);
+        pipe_handled = decode_miniaudio(current_filepath.c_str(), start_time);
     } else {
         g_printerr("Decoder: Unsupported format or input type for %s\n", current_filepath.c_str());
-        running = false;
+        if (on_error_callback) {
+            on_error_callback("Unsupported audio format.", error_user_data);
+        }
+    }
+
+    if (!pipe_handled && !stop_flag) {
+        // Ensure GStreamer filesrc never remains blocked indefinitely in open(PIPE_PATH).
+        int fd = open_audio_pipe();
+        if (fd >= 0) close(fd);
     }
 }
 
-void Decoder::decode_mp4_file(const char* filepath, int start_time) {
+bool Decoder::decode_mp4_file(const char* filepath, int start_time) {
     std::lock_guard<std::mutex> lock(mp4_mutex);
 
     if (mp4read_open(const_cast<char*>(filepath)) != 0) {
         g_printerr("Decoder: Failed to open file with mp4read: %s\n", filepath);
-        return;
+        return false;
     }
 
     NeAACDecHandle hDecoder = NeAACDecOpen();
     if (!hDecoder) {
         g_printerr("Decoder: Failed to open FAAD2 decoder\n");
         mp4read_close();
-        return;
+        return false;
     }
 
     NeAACDecConfigurationPtr config = NeAACDecGetCurrentConfiguration(hDecoder);
@@ -548,7 +632,7 @@ void Decoder::decode_mp4_file(const char* filepath, int start_time) {
         g_printerr("Decoder: Failed to initialize FAAD2 with ASC\n");
         NeAACDecClose(hDecoder);
         mp4read_close();
-        return;
+        return false;
     }
     g_print("Decoder: M4B Init %lu Hz, %d channels\n", samplerate, channels);
 
@@ -560,12 +644,12 @@ void Decoder::decode_mp4_file(const char* filepath, int start_time) {
         
         unsigned long target_frame = (unsigned long)((double)start_time * samplerate / samples_per_frame);
         
-        if (target_frame < mp4config.frame.nsamples) {
-             if (mp4read_seek(target_frame) == 0) {
-                 g_print("Decoder: Seeked to %d seconds (frame %lu)\n", start_time, target_frame);
-             } else {
-                 g_printerr("Decoder: Failed to seek to frame %lu\n", target_frame);
-             }
+        if (target_frame < mp4config.frame.nsamples && mp4read_seek(target_frame) == 0) {
+            g_print("Decoder: Seeked to %d seconds (frame %lu)\n", start_time, target_frame);
+        } else {
+            g_printerr("Decoder: Failed to seek to frame %lu\n", target_frame);
+            mp4read_seek(0);
+            seek_reset_to_zero = true;
         }
     } else {
         mp4read_seek(0);
@@ -574,25 +658,30 @@ void Decoder::decode_mp4_file(const char* filepath, int start_time) {
     if (stop_flag) {
         NeAACDecClose(hDecoder);
         mp4read_close();
-        return;
+        return true;
     }
 
-    int fd = open(PIPE_PATH, O_WRONLY);
+    int fd = open_audio_pipe();
     if (fd == -1) {
-        perror("Decoder: Failed to open pipe");
         NeAACDecClose(hDecoder);
         mp4read_close();
-        return;
+        return true;
     }
 
     if (stop_flag) {
         close(fd);
         NeAACDecClose(hDecoder);
         mp4read_close();
-        return;
+        return true;
     }
 
+    std::vector<int16_t> stereo;
     while (!stop_flag) {
+        if (paused && !wait_while_paused(fd)) {
+            break;
+        }
+        if (stop_flag) break;
+
         if (mp4read_frame() != 0) {
             break;
         }
@@ -607,23 +696,25 @@ void Decoder::decode_mp4_file(const char* filepath, int start_time) {
              continue;
         }
 
-        if (frameInfo.samples > 0) {
-            int16_t* samples = (int16_t*)sample_buffer;
-            double vol = volume.load();
-            if (vol != 1.0) {
-                for (unsigned int i = 0; i < frameInfo.samples; ++i) {
-                    samples[i] = (int16_t)(samples[i] * vol);
-                }
-            }
-            ssize_t to_write = frameInfo.samples * 2; 
-            ssize_t written = write(fd, samples, to_write);
+        if (frameInfo.samples > 0 && sample_buffer != NULL) {
+            size_t ch = (frameInfo.channels > 0) ? (size_t)frameInfo.channels : 2;
+            size_t frames = (size_t)frameInfo.samples / ch;
+            if (frames == 0) continue;
 
-            if (written == -1) {
-                if (errno == EPIPE) {
+            if (ch == 1) {
+                stereo.resize(frames * 2);
+                const int16_t* pcm = static_cast<const int16_t*>(sample_buffer);
+                for (size_t i = 0; i < frames; ++i) {
+                    stereo[i * 2] = pcm[i];
+                    stereo[i * 2 + 1] = pcm[i];
+                }
+                if (!emit_pcm(fd, stereo.data(), frames * 2, frames)) {
                     break;
                 }
-                perror("Decoder: write error");
-                break;
+            } else {
+                if (!emit_pcm(fd, (int16_t*)sample_buffer, (size_t)frameInfo.samples, frames)) {
+                    break;
+                }
             }
         }
     }
@@ -632,16 +723,17 @@ void Decoder::decode_mp4_file(const char* filepath, int start_time) {
     NeAACDecClose(hDecoder);
     mp4read_close();
     g_print("Decoder: M4B Thread exiting.\n");
+    return true;
 }
 
-void Decoder::decode_miniaudio(const char* filepath, int start_time) {
+bool Decoder::decode_miniaudio(const char* filepath, int start_time) {
     ma_decoder_config decoder_config = ma_decoder_config_init(ma_format_s16, 2, 0); 
     ma_decoder decoder;
     
     ma_result result = ma_decoder_init_file(filepath, &decoder_config, &decoder);
     if (result != MA_SUCCESS) {
         g_printerr("Decoder: Failed to open file with miniaudio: %s (Result: %d)\n", filepath, result);
-        return;
+        return false;
     }
     
     g_print("Decoder: Miniaudio Init %d Hz, %d channels\n", decoder.outputSampleRate, decoder.outputChannels);
@@ -651,28 +743,33 @@ void Decoder::decode_miniaudio(const char* filepath, int start_time) {
         result = ma_decoder_seek_to_pcm_frame(&decoder, target_frame);
         if (result != MA_SUCCESS) {
             g_printerr("Decoder: Failed to seek to %d seconds\n", start_time);
+            seek_reset_to_zero = true;
         } else {
             g_print("Decoder: Seeked to %d seconds\n", start_time);
         }
     }
 
-    int fd = open(PIPE_PATH, O_WRONLY);
+    int fd = open_audio_pipe();
     if (fd == -1) {
-        perror("Decoder: Failed to open pipe");
         ma_decoder_uninit(&decoder);
-        return;
+        return true;
     }
     
     if (stop_flag) {
         close(fd);
         ma_decoder_uninit(&decoder);
-        return;
+        return true;
     }
 
     const size_t FRAMES_PER_READ = 1024;
     std::vector<int16_t> pcm_buffer(FRAMES_PER_READ * decoder.outputChannels);
 
     while (!stop_flag) {
+        if (paused && !wait_while_paused(fd)) {
+            break;
+        }
+        if (stop_flag) break;
+
         ma_uint64 frames_read = 0;
         result = ma_decoder_read_pcm_frames(&decoder, pcm_buffer.data(), FRAMES_PER_READ, &frames_read);
         
@@ -683,21 +780,9 @@ void Decoder::decode_miniaudio(const char* filepath, int start_time) {
             break;
         }
 
-        double vol = volume.load();
-        if (vol != 1.0) {
-            for (size_t i = 0; i < frames_read * decoder.outputChannels; ++i) {
-                pcm_buffer[i] = (int16_t)(pcm_buffer[i] * vol);
-            }
-        }
-
-        ssize_t to_write = frames_read * decoder.outputChannels * sizeof(int16_t);
-        ssize_t written = write(fd, pcm_buffer.data(), to_write);
-
-        if (written == -1) {
-            if (errno == EPIPE) {
-                break;
-            }
-            perror("Decoder: write error");
+        if (!emit_pcm(fd, pcm_buffer.data(),
+                      (size_t)(frames_read * decoder.outputChannels),
+                      (size_t)frames_read)) {
             break;
         }
         
@@ -707,30 +792,30 @@ void Decoder::decode_miniaudio(const char* filepath, int start_time) {
     close(fd);
     ma_decoder_uninit(&decoder);
     g_print("Decoder: Miniaudio Thread exiting.\n");
+    return true;
 }
 
-void Decoder::decode_stream(const char* url) {
+bool Decoder::decode_stream(const char* url) {
     StreamSource src;
     if (!stream_source_open(&src, url, this)) {
         g_printerr("Decoder: Failed to open stream: %s\n", url);
         if (on_error_callback) {
             on_error_callback("Unable to connect to the stream.", error_user_data);
         }
-        return;
+        return false;
     }
 
     if (stop_flag) {
         stream_source_close(&src, this);
-        return;
+        return true;
     }
 
     AudioFormat format = sniff_stream_format(&src, url);
 
-    int fd = open(PIPE_PATH, O_WRONLY);
+    int fd = open_audio_pipe();
     if (fd == -1) {
-        perror("Decoder: Failed to open pipe");
         stream_source_close(&src, this);
-        return;
+        return true;
     }
 
     if (format == AudioFormat::AAC_ADTS) {
@@ -744,6 +829,7 @@ void Decoder::decode_stream(const char* url) {
     close(fd);
     stream_source_close(&src, this);
     g_print("Decoder: Stream Thread exiting.\n");
+    return true;
 }
 
 void Decoder::decode_stream_miniaudio(StreamSource* src, const char* url, int out_fd) {
@@ -786,6 +872,11 @@ void Decoder::decode_stream_miniaudio(StreamSource* src, const char* url, int ou
     std::vector<int16_t> pcm_buffer(FRAMES_PER_READ * decoder.outputChannels);
 
     while (!stop_flag) {
+        if (paused && !wait_while_paused(out_fd)) {
+            break;
+        }
+        if (stop_flag) break;
+
         ma_uint64 frames_read = 0;
         result = ma_decoder_read_pcm_frames(&decoder, pcm_buffer.data(), FRAMES_PER_READ, &frames_read);
 
@@ -796,21 +887,9 @@ void Decoder::decode_stream_miniaudio(StreamSource* src, const char* url, int ou
             break;
         }
 
-        double vol = volume.load();
-        if (vol != 1.0) {
-            for (size_t i = 0; i < frames_read * decoder.outputChannels; ++i) {
-                pcm_buffer[i] = (int16_t)(pcm_buffer[i] * vol);
-            }
-        }
-
-        ssize_t to_write = frames_read * decoder.outputChannels * sizeof(int16_t);
-        ssize_t written = write(out_fd, pcm_buffer.data(), to_write);
-
-        if (written == -1) {
-            if (errno == EPIPE) {
-                break;
-            }
-            perror("Decoder: write error");
+        if (!emit_pcm(out_fd, pcm_buffer.data(),
+                      (size_t)(frames_read * decoder.outputChannels),
+                      (size_t)frames_read)) {
             break;
         }
 
@@ -900,6 +979,11 @@ void Decoder::decode_stream_aac(StreamSource* src, int out_fd) {
     bool eof = false;
 
     while (!stop_flag) {
+        if (paused && !wait_while_paused(out_fd)) {
+            break;
+        }
+        if (stop_flag) break;
+
         if (len < REFILL_BELOW && !eof) {
             ssize_t n = stream_source_read(src, buf.data() + len, BUF_CAP - len);
             if (n > 0) {
@@ -1028,19 +1112,8 @@ void Decoder::decode_stream_aac(StreamSource* src, int out_fd) {
 
         if (out_frames == 0) continue;
 
-        double vol = volume.load();
-        if (vol != 1.0) {
-            int16_t* writable = (out_pcm == stereo.data()) ? stereo.data() : resampled.data();
-            for (size_t i = 0; i < out_frames * STREAM_OUTPUT_CHANNELS; ++i) {
-                writable[i] = (int16_t)(writable[i] * vol);
-            }
-        }
-
-        ssize_t to_write = (ssize_t)(out_frames * STREAM_OUTPUT_CHANNELS * sizeof(int16_t));
-        ssize_t written = write(out_fd, out_pcm, to_write);
-        if (written == -1) {
-            if (errno == EPIPE) break;
-            perror("Decoder: write error");
+        int16_t* writable = (out_pcm == stereo.data()) ? stereo.data() : resampled.data();
+        if (!emit_pcm(out_fd, writable, out_frames * STREAM_OUTPUT_CHANNELS, out_frames)) {
             break;
         }
     }
@@ -1072,7 +1145,8 @@ MusicBackend::MusicBackend()
       on_eos_callback(NULL), eos_user_data(NULL),
       on_error_callback(NULL), error_user_data(NULL),
       on_metadata_callback(NULL), metadata_user_data(NULL),
-      last_position(0), current_volume(1.0)
+      last_position(0), start_offset_ns(0), current_volume(1.0),
+      pipeline_playing(false), deep_paused(false), pause_timeout_id(0)
 {
     signal(SIGPIPE, SIG_IGN);
 
@@ -1137,26 +1211,32 @@ gint64 MusicBackend::get_duration() {
 }
 
 gint64 MusicBackend::get_position() {
-    if (is_paused) {
+    if (is_paused || !pipeline || !is_playing) {
         return last_position;
     }
 
-    if (pipeline && is_playing) {
-        GstClock *clock = gst_element_get_clock(pipeline);
-        if (clock) {
-            GstClockTime current_time = gst_clock_get_time(clock);
-            GstClockTime base_time = gst_element_get_base_time(pipeline);
-            gst_object_unref(clock);
-
-            if (GST_CLOCK_TIME_IS_VALID(base_time) && current_time > base_time) {
-                return (gint64)(current_time - base_time) + last_position;
-            }
+    if (!pipeline_playing) {
+        GstState cur = GST_STATE_NULL;
+        if (gst_element_get_state(pipeline, &cur, NULL, 0) != GST_STATE_CHANGE_FAILURE &&
+            cur == GST_STATE_PLAYING) {
+            pipeline_playing = true;
         }
     }
-    return last_position;
+    if (!pipeline_playing) {
+        return last_position;
+    }
+
+    if (decoder->consume_seek_reset()) {
+        start_offset_ns = 0;
+    }
+    gint64 rate = (current_samplerate > 0) ? current_samplerate : 44100;
+    uint64_t frames = decoder->get_frames_written();
+    uint64_t sec = frames / (uint64_t)rate;
+    uint64_t rem = frames % (uint64_t)rate;
+    return start_offset_ns + (gint64)(sec * (uint64_t)GST_SECOND + (rem * (uint64_t)GST_SECOND) / (uint64_t)rate);
 }
 
-void MusicBackend::read_metadata(const char* filepath) {
+bool MusicBackend::read_metadata(const char* filepath) {
     meta_title.clear();
     meta_artist.clear();
     meta_album.clear();
@@ -1165,16 +1245,17 @@ void MusicBackend::read_metadata(const char* filepath) {
     current_samplerate = 44100; 
     total_duration = 0;
 
-    if (filepath == nullptr) return;
+    if (filepath == nullptr || *filepath == '\0') return false;
 
     InputType type = detect_input_type_helper(filepath);
     AudioFormat format = detect_format_helper(filepath, type);
 
     if (type == InputType::STREAM) { 
-        return; 
+        return true; 
     }
 
     if (format == AudioFormat::M4B_AAC) {
+        bool ok = false;
         std::lock_guard<std::mutex> lock(mp4_mutex);
         mp4config.verbose.tags = 1;
 
@@ -1207,6 +1288,7 @@ void MusicBackend::read_metadata(const char* filepath) {
                      if (rate > 0) {
                          current_samplerate = (int)rate;
                      }
+                     ok = true;
                  }
                  NeAACDecClose(hDecoder);
             }
@@ -1220,6 +1302,7 @@ void MusicBackend::read_metadata(const char* filepath) {
             g_printerr("Backend: Failed to read metadata for %s\n", filepath);
         }
         mp4config.verbose.tags = 0;
+        return ok;
     } else if (format == AudioFormat::MINIAUDIO) {
         // miniaudio has no tag API, so ID3 and Vorbis comments are parsed
         // separately. Missing tags stay empty and the UI falls back to the file
@@ -1230,22 +1313,30 @@ void MusicBackend::read_metadata(const char* filepath) {
             meta_artist = tags.artist;
             meta_album = tags.album;
         }
+        if (tags.duration_seconds > 0) {
+            total_duration = (gint64)tags.duration_seconds * GST_SECOND;
+        }
 
         ma_decoder_config decoder_config = ma_decoder_config_init(ma_format_s16, 2, 0);
         ma_decoder temp_decoder;
         ma_result result = ma_decoder_init_file(filepath, &decoder_config, &temp_decoder);
         if (result == MA_SUCCESS) {
             current_samplerate = temp_decoder.outputSampleRate;
-            ma_uint64 lengthInFrames;
-            if (ma_decoder_get_length_in_pcm_frames(&temp_decoder, &lengthInFrames) == MA_SUCCESS) {
-                total_duration = (gint64)lengthInFrames * GST_SECOND / current_samplerate;
+            if (total_duration <= 0 && current_samplerate > 0) {
+                ma_uint64 lengthInFrames;
+                if (ma_decoder_get_length_in_pcm_frames(&temp_decoder, &lengthInFrames) == MA_SUCCESS) {
+                    total_duration = (gint64)lengthInFrames * GST_SECOND / current_samplerate;
+                }
             }
             ma_decoder_uninit(&temp_decoder);
             g_print("Backend: Miniaudio metadata %d Hz, %lld ns duration\n", current_samplerate, (long long)total_duration);
+            return true;
         } else {
-             g_printerr("Backend: Miniaudio failed to probe %s\n", filepath);
+            g_printerr("Backend: Miniaudio failed to probe %s\n", filepath);
+            return false;
         }
     }
+    return false;
 }
 
 void MusicBackend::play_file(const char* filepath, int start_time) {
@@ -1255,6 +1346,13 @@ void MusicBackend::play_file(const char* filepath, int start_time) {
         stop();
     }
 
+    if (filepath == nullptr || *filepath == '\0') {
+        if (on_error_callback) {
+            on_error_callback("Invalid audio track path.", error_user_data);
+        }
+        return;
+    }
+
     current_filepath_str = filepath;
     
     InputType type = detect_input_type_helper(filepath);
@@ -1262,25 +1360,37 @@ void MusicBackend::play_file(const char* filepath, int start_time) {
         current_samplerate = 44100; 
         total_duration = 0;
     } else {
-        read_metadata(filepath);
+        if (!read_metadata(filepath)) {
+            g_printerr("Backend: Cannot play missing or unreadable file: %s\n", filepath);
+            current_filepath_str.clear();
+            last_position = 0;
+            start_offset_ns = 0;
+            if (on_error_callback) {
+                on_error_callback("Unable to open or decode audio file.", error_user_data);
+            }
+            return;
+        }
     }
 
     g_print("Backend: Playing %s from %d\n", filepath, start_time);
     is_playing = true;
     is_paused = false;
-    last_position = start_time * GST_SECOND;
+    deep_paused = false;
+    pipeline_playing = false;
+    start_offset_ns = (gint64)start_time * GST_SECOND;
+    last_position = start_offset_ns;
 
     int rate = (current_samplerate > 0) ? current_samplerate : 44100;
 
     GError *pipeline_error = NULL;
 #ifdef GST10
     gchar *pipeline_desc = g_strdup_printf(
-        "filesrc location=\"%s\" ! audio/x-raw, format=S16LE, layout=interleaved, rate=%d, channels=2 ! queue ! %s",
+        "filesrc location=\"%s\" ! audio/x-raw, format=S16LE, layout=interleaved, rate=%d, channels=2 ! queue max-size-bytes=32768 max-size-buffers=0 max-size-time=0 ! %s",
         PIPE_PATH, rate, audio_sink()
     );
 #else
     gchar *pipeline_desc = g_strdup_printf(
-        "filesrc location=\"%s\" ! audio/x-raw-int, endianness=1234, signed=true, width=16, depth=16, rate=%d, channels=2 ! queue ! %s",
+        "filesrc location=\"%s\" ! audio/x-raw-int, endianness=1234, signed=true, width=16, depth=16, rate=%d, channels=2 ! queue max-size-bytes=32768 max-size-buffers=0 max-size-time=0 ! %s",
         PIPE_PATH, rate, audio_sink()
     );
 #endif
@@ -1303,6 +1413,7 @@ void MusicBackend::play_file(const char* filepath, int start_time) {
     gst_object_unref(bus);
 
     if (!decoder->start(filepath, start_time)) {
+        is_playing = false;
         cleanup_pipeline();
         return;
     }
@@ -1310,34 +1421,57 @@ void MusicBackend::play_file(const char* filepath, int start_time) {
     gst_element_set_state(pipeline, GST_STATE_PLAYING);
 }
 
+void MusicBackend::cancel_pause_timeout() {
+    if (pause_timeout_id > 0) {
+        g_source_remove(pause_timeout_id);
+        pause_timeout_id = 0;
+    }
+}
+
+gboolean MusicBackend::on_pause_timeout_cb(gpointer data) {
+    MusicBackend* self = static_cast<MusicBackend*>(data);
+    self->pause_timeout_id = 0;
+    if (self->pipeline && self->is_playing && self->is_paused && !self->deep_paused) {
+        g_print("Backend: Pause timeout reached, suspending audio sink.\n");
+        self->deep_paused = true;
+        self->pipeline_playing = false;
+        gst_element_set_state(self->pipeline, GST_STATE_PAUSED);
+    }
+    return FALSE;
+}
+
 void MusicBackend::pause() {
     if (!pipeline || !is_playing) return;
 
     if (is_paused) {
-        GstClock *clock = gst_element_get_clock(pipeline);
-        if (clock) {
-            GstClockTime current_time = gst_clock_get_time(clock);
-            GstClockTime base_time = gst_element_get_base_time(pipeline);
-            gst_object_unref(clock);
-
-            if (GST_CLOCK_TIME_IS_VALID(base_time) && current_time > base_time) {
-                gint64 running_time = (gint64)(current_time - base_time);
-                last_position -= running_time;
-            }
+        cancel_pause_timeout();
+        if (deep_paused) {
+            pipeline_playing = false;
+            deep_paused = false;
+            decoder->set_paused(false);
+            gst_element_set_state(pipeline, GST_STATE_PLAYING);
+        } else {
+            // Pipeline stayed PLAYING with silent PCM, so resume is immediate.
+            decoder->set_paused(false);
         }
-        
-        gst_element_set_state(pipeline, GST_STATE_PLAYING);
         is_paused = false;
     } else {
         last_position = get_position();
-        gst_element_set_state(pipeline, GST_STATE_PAUSED);
+        deep_paused = false;
+        decoder->set_paused(true);
         is_paused = true;
+        cancel_pause_timeout();
+        pause_timeout_id = g_timeout_add_seconds(PAUSE_SLEEP_TIMEOUT_SEC, on_pause_timeout_cb, this);
     }
 }
 
 void MusicBackend::stop() {
     if (stopping) return;
     stopping = true;
+
+    cancel_pause_timeout();
+    pipeline_playing = false;
+    deep_paused = false;
 
     if (pipeline) {
         gst_element_set_state(pipeline, GST_STATE_NULL);
@@ -1350,6 +1484,8 @@ void MusicBackend::stop() {
     stopping = false;
     is_playing = false;
     is_paused = false;
+    last_position = 0;
+    start_offset_ns = 0;
 }
 
 void MusicBackend::set_volume(double volume) {
@@ -1362,6 +1498,8 @@ double MusicBackend::get_volume() {
 }
 
 void MusicBackend::cleanup_pipeline() {
+    cancel_pause_timeout();
+    pipeline_playing = false;
     if (bus_watch_id > 0) {
         g_source_remove(bus_watch_id);
         bus_watch_id = 0;
@@ -1378,6 +1516,18 @@ gboolean MusicBackend::bus_callback_func(GstBus *bus, GstMessage *msg, gpointer 
     MusicBackend* self = static_cast<MusicBackend*>(data);
 
     switch (GST_MESSAGE_TYPE(msg)) {
+        case GST_MESSAGE_STATE_CHANGED: {
+            if (self->pipeline && GST_MESSAGE_SRC(msg) == GST_OBJECT(self->pipeline)) {
+                GstState old_state, new_state, pending_state;
+                gst_message_parse_state_changed(msg, &old_state, &new_state, &pending_state);
+                if (new_state == GST_STATE_PLAYING) {
+                    self->pipeline_playing = true;
+                } else if (new_state < GST_STATE_PLAYING) {
+                    self->pipeline_playing = false;
+                }
+            }
+            break;
+        }
         case GST_MESSAGE_EOS:
             g_print("Backend: EOS reached.\n");
             self->stop(); 

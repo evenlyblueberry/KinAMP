@@ -41,6 +41,8 @@
 #include "assets/folder_add_icon-lr.h"
 #include "assets/playlist_clear_icon.h"
 #include "assets/playlist_clear_icon-lr.h"
+#include "assets/playlist_icon.h"
+#include "assets/playlist_icon-lr.h"
 #include "assets/sleep_icon.h"
 #include "assets/sleep_icon-lr.h"
 #include "assets/info_icon.h"

@@ -69,8 +69,8 @@ struct CliState {
     bool stopped;            // explicitly stopped, as opposed to never started
 };
 
-// Global pointer for signal handling
-static CliState* g_state = nullptr;
+// Global self-pipe for async-signal-safe SIGINT/SIGTERM delivery to the main loop.
+static int sig_pipe[2] = {-1, -1};
 
 // Config and playlist files are relative to the working directory, which the
 // launchers set to the install directory: they have to persist across reboots.
@@ -404,11 +404,33 @@ static void write_status(CliState* state) {
     rename(tmp_path.c_str(), path.c_str());
 }
 
+struct CliMetaIdle {
+    CliState* state;
+    std::string title;
+};
+
+static void free_cli_meta_idle(gpointer data) {
+    delete (CliMetaIdle*)data;
+}
+
+static gboolean on_metadata_idle(gpointer data) {
+    CliMetaIdle* msg = (CliMetaIdle*)data;
+    if (msg->state && msg->state->backend && !msg->state->stopped &&
+        msg->state->is_radio_mode && msg->state->backend->is_playing) {
+        msg->state->backend->meta_title = msg->title;
+        write_status(msg->state);
+    }
+    return FALSE;
+}
+
 // --- Callback: ICY now-playing title for radio streams ---
+// Runs on the decoder thread; marshal to the GLib main loop before mutating state.
 void on_metadata_callback(const char* title, void* user_data) {
-    CliState* state = (CliState*)user_data;
-    if (title) state->backend->meta_title = title;
-    write_status(state);
+    if (!title || !user_data) return;
+    CliMetaIdle* msg = new CliMetaIdle();
+    msg->state = (CliState*)user_data;
+    msg->title = title;
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, on_metadata_idle, msg, free_cli_meta_idle);
 }
 
 // --- Logic: Play a specific index ---
@@ -765,11 +787,28 @@ static void teardown_control_channel(CliState* state) {
 // left behind for the next instance to trip over.
 void handle_sigint(int sig) {
     (void)sig;
-    if (g_state) {
-        g_print("\nStopping...\n");
-        g_state->backend->stop();
-        g_main_loop_quit(g_state->loop);
+    int saved_errno = errno;
+    if (sig_pipe[1] >= 0) {
+        ssize_t r = write(sig_pipe[1], "Q", 1);
+        (void)r;
     }
+    errno = saved_errno;
+}
+
+static gboolean on_sig_pipe_readable(GIOChannel* source, GIOCondition cond, gpointer data) {
+    (void)source;
+    (void)cond;
+    CliState* state = (CliState*)data;
+    char buf[16];
+    while (sig_pipe[0] >= 0 && read(sig_pipe[0], buf, sizeof(buf)) > 0) {}
+    g_print("\nStopping...\n");
+    if (state && state->backend) {
+        state->backend->stop();
+    }
+    if (state && state->loop) {
+        g_main_loop_quit(state->loop);
+    }
+    return FALSE;
 }
 
 int main(int argc, char* argv[]) {
@@ -792,7 +831,6 @@ int main(int argc, char* argv[]) {
     state.status_timer_id = 0;
     state.reconnect_timer_id = 0;
     state.stopped = false;
-    g_state = &state;
 
     // 2. Parse Arguments
     std::string playlist_arg;
@@ -900,7 +938,19 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // 4. Setup Signal Handling
+    // 4. Setup Signal Handling (async-signal-safe self-pipe)
+    guint sig_watch_id = 0;
+    if (pipe(sig_pipe) == 0) {
+        for (int i = 0; i < 2; ++i) {
+            int fl = fcntl(sig_pipe[i], F_GETFL, 0);
+            if (fl >= 0) fcntl(sig_pipe[i], F_SETFL, fl | O_NONBLOCK);
+            int fdfl = fcntl(sig_pipe[i], F_GETFD, 0);
+            if (fdfl >= 0) fcntl(sig_pipe[i], F_SETFD, fdfl | FD_CLOEXEC);
+        }
+        GIOChannel* sig_ch = g_io_channel_unix_new(sig_pipe[0]);
+        sig_watch_id = g_io_add_watch(sig_ch, G_IO_IN, on_sig_pipe_readable, &state);
+        g_io_channel_unref(sig_ch);
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handle_sigint;
@@ -939,6 +989,15 @@ int main(int argc, char* argv[]) {
     g_main_loop_run(loop);
 
     // 7. Cleanup
+    if (sig_watch_id > 0) {
+        g_source_remove(sig_watch_id);
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (sig_pipe[i] >= 0) {
+            close(sig_pipe[i]);
+            sig_pipe[i] = -1;
+        }
+    }
     teardown_control_channel(&state);
     g_main_loop_unref(loop);
 

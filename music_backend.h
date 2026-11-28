@@ -71,10 +71,17 @@ public:
     void emit_metadata(const std::string& raw_title);
 
     void set_volume(double vol);
+    void set_paused(bool pause_state);
+    bool is_paused() const;
+    uint64_t get_frames_written() const;
+    bool consume_seek_reset();
 
 private:
     std::atomic<bool> stop_flag;
     std::atomic<bool> running;
+    std::atomic<bool> paused;
+    std::atomic<bool> seek_reset_to_zero;
+    std::atomic<uint64_t> frames_written;
     pthread_t thread_id;
     std::string current_filepath;
     int start_time;
@@ -95,15 +102,18 @@ private:
     void decode_loop();
 
     // Decoding Strategies
-    void decode_mp4_file(const char* filepath, int start_time);
-    void decode_miniaudio(const char* filepath, int start_time); // For files
-    void decode_stream(const char* url); // HTTP streams: open, sniff, dispatch
+    bool decode_mp4_file(const char* filepath, int start_time);
+    bool decode_miniaudio(const char* filepath, int start_time); // For files
+    bool decode_stream(const char* url); // HTTP streams: open, sniff, dispatch
     void decode_stream_miniaudio(StreamSource* src, const char* url, int out_fd);
     void decode_stream_aac(StreamSource* src, int out_fd); // Raw AAC/ADTS via FAAD2
 
     // Helpers
     AudioFormat detect_format(const char* resource, InputType type);
     InputType detect_input_type(const char* resource);
+    bool write_all(int fd, const void* buf, size_t len);
+    bool wait_while_paused(int fd);
+    bool emit_pcm(int fd, int16_t* samples, size_t sample_count, size_t frame_count);
 };
 
 // --- MusicBackend Class ---
@@ -135,7 +145,7 @@ public:
     void set_error_callback(ErrorCallback callback, void* user_data);
     void set_metadata_callback(MetadataCallback callback, void* user_data);
 
-    void read_metadata(const char* filepath);
+    bool read_metadata(const char* filepath);
     
     std::string meta_title;
     std::string meta_artist;
@@ -165,7 +175,15 @@ private:
     void* metadata_user_data;
 
     gint64 last_position;
+    gint64 start_offset_ns;
     double current_volume;
+    std::atomic<bool> pipeline_playing;
+    bool deep_paused;
+    guint pause_timeout_id;
+
+    static const int PAUSE_SLEEP_TIMEOUT_SEC = 300;
+    void cancel_pause_timeout();
+    static gboolean on_pause_timeout_cb(gpointer data);
 
     // Helper to cleanup GStreamer resources
     void cleanup_pipeline();
